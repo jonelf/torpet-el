@@ -16,9 +16,18 @@ aws login --profile personal   # the IAM user jonelf
 ```
 
 `deploy.sh` bundles the function together with the MELCloud library, which is published to GitHub Packages and needs a
-token to download: create a classic personal access token with only `read:packages` on the GitHub account that owns
-the repo, and `export NODE_AUTH_TOKEN=<token>` in the terminal before `./deploy.sh`. The token is only used on your
-machine and is never written to a file. The first run creates `package-lock.json`; commit it.
+token with `read:packages` to download. It looks for one in `NODE_AUTH_TOKEN`, and otherwise uses the GitHub CLI's
+token for `jonelf` (change it with `GH_USER`). Give that token the scope once:
+
+```bash
+gh auth switch --user jonelf
+gh auth refresh -h github.com -s read:packages   # approve in the browser
+gh auth switch --user <your other account>
+```
+
+Or create a classic personal access token with only `read:packages` and `export NODE_AUTH_TOKEN=<token>` before
+`./deploy.sh`. The token is only used on your machine and is never written to a file. The first run creates
+`package-lock.json`; commit it.
 
 Subscribe to the ntfy topic that `setup-params.sh` prints, in the ntfy app on your phone. Test it with:
 

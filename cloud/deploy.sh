@@ -16,9 +16,15 @@ aws cloudformation deploy \
   --no-fail-on-empty-changeset
 
 # The function is bundled with the MELCloud library. It comes from GitHub Packages, which needs a token with
-# read:packages in NODE_AUTH_TOKEN (see README); the token is only used here, on this machine.
+# read:packages in NODE_AUTH_TOKEN. Without one, the GitHub CLI's token for $GH_USER (default jonelf, the repo's
+# owner) is used; give it the scope once with: gh auth switch --user jonelf && gh auth refresh -s read:packages
+# The token is only used here, on this machine, and is never written to a file.
 if [ ! -d node_modules/@olivierzal/melcloud-api ] || [ ! -d node_modules/esbuild ]; then
-  : "${NODE_AUTH_TOKEN:?Set NODE_AUTH_TOKEN to a GitHub token with read:packages (see cloud/README.md)}"
+  if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+    NODE_AUTH_TOKEN="$(gh auth token --user "${GH_USER:-jonelf}" 2>/dev/null || true)"
+  fi
+  : "${NODE_AUTH_TOKEN:?No GitHub token with read:packages: set NODE_AUTH_TOKEN, or see cloud/README.md for the gh login}"
+  export NODE_AUTH_TOKEN
   npm install --no-audit --no-fund
 fi
 tmp="$(mktemp -d)"
