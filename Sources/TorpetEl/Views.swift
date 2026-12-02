@@ -689,7 +689,7 @@ private func chartAxisLabel(_ d: Date, span: ChartSpan) -> String {
 
 /// The height of a chart: one fixed height in the popover (the same for all three charts, so switching between them
 /// doesn't move the page), and `nil` in the big window, where the chart takes all the room there is.
-private struct ChartHeightKey: EnvironmentKey { static let defaultValue: CGFloat? = 320 }
+private struct ChartHeightKey: EnvironmentKey { static let defaultValue: CGFloat? = 260 }
 
 private extension EnvironmentValues {
     var chartHeight: CGFloat? {

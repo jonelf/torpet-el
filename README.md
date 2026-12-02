@@ -5,7 +5,7 @@ alarm when a freezer stops drawing power. It also watches the Mitsubishi air-to-
 so the water pipes don't freeze. The watching itself runs in AWS (see [cloud/](cloud/README.md)), so alarms
 reach your phone through ntfy even when the Mac is asleep or off. The app shows what the cloud sees.
 
-<p align="center"><img src="docs/screenshot.png" width="420" alt="Torpet El menu bar window with the two freezers side by side, the heat pump card and the energy chart"></p>
+<p align="center"><img src="docs/screenshot.png" width="420" alt="Torpet El menu bar window with the two freezers side by side, the heat pump card, the two thermometers and the energy chart"></p>
 
 The menu bar shows the watched plugs' current power and the heat pump's room temperature, for example
 `⚡ 84 W  63 W  12,5°`, and switches to `⚠` when something is wrong. Click it to see:
