@@ -11,6 +11,7 @@ import {
 } from '@aws-sdk/lib-dynamodb';
 import { GetParametersByPathCommand, SSMClient } from '@aws-sdk/client-ssm';
 import { controlHeatPump, defaultHeatWatch, parseHeatCommand, parseHeatWatch, pollHeatPump } from './heatpump.mjs';
+import { isSensor, pollSensors, sensorStatus } from './sensors.mjs';
 
 const TABLE = process.env.TABLE;
 const PARAM_PATH = process.env.PARAM_PATH ?? '/torpet-el';
@@ -329,6 +330,7 @@ function fmtWatts(w) {
 // WATCH#<id> / 0   alarm settings for a plug (written by the Mac app, so they're kept apart from META)
 // S#<id> / <unix seconds>   one reading, deleted by TTL after KEEP_DAYS
 // TOKEN / 0   cached Tuya token
+// META's sensors, TWATCH#<id> / 0, T#<id> / <unix s>   the thermometers: see sensors.mjs
 // HP / 0, MELCLOUD / 0, H#<id> / <unix s>, E#<id> / <unix s>   the heat pump: see heatpump.mjs
 
 async function getItem(pk) {
@@ -445,12 +447,27 @@ async function pollTuya(cfg) {
     body: L('Tuya svarar som vanligt igen.', 'Tuya is answering again.'),
   });
 
-  const names = Object.fromEntries(list.map((d) => [d.id, d.name ?? d.id]));
-  const watches = await loadWatches(list.map((d) => d.id), names);
-  const samples = [];
   const ttl = now + KEEP_DAYS * 86_400;
+  // Thermometers come in the same list, but have their own readings and alarms.
+  const sensors = list.filter(isSensor);
+  for (const d of sensors) {
+    // Seen as plugs before sensors were known. Only then: the sensors' own offline alarm has the same key.
+    if (!meta.devices[d.id]) continue;
+    delete meta.devices[d.id];
+    delete meta.alarms[`${d.id}|idle`];
+    delete meta.alarms[`${d.id}|offline`];
+  }
+  const samples = await pollSensors({
+    cfg, meta, list: sensors, now, ttl, getItem,
+    scales: (id) => tuyaScales(cfg, id).catch((e) => { console.warn('specifications', id, e.message); return undefined; }),
+    alarm: { transition, L, fmtTime },
+  }).catch((e) => { console.error('Sensors:', e); return []; });
+  const plugs = list.filter((d) => !isSensor(d));
 
-  for (const d of list) {
+  const names = Object.fromEntries(plugs.map((d) => [d.id, d.name ?? d.id]));
+  const watches = await loadWatches(plugs.map((d) => d.id), names);
+
+  for (const d of plugs) {
     const dev = (meta.devices[d.id] ??= { state: {} });
     if (!dev.scales) {
       // Without a spec the standard scales are used; try again next run.
@@ -561,6 +578,7 @@ async function http(event) {
       tuyaFailingSince: meta.tuyaFailingSince ?? null,
       trialExpires: cfg.trialExpires,
       plugs,
+      sensors: await sensorStatus(meta, getItem),
       heatPumps: Object.entries(hp?.units ?? {}).map(([id, u]) => ({
         ...u.latest,
         watch: heatWatches[id] ?? defaultHeatWatch(),
@@ -616,6 +634,33 @@ async function http(event) {
           rssi: it.rssi ?? null, connected: it.connected ?? null, error: it.error ?? null,
         })),
       });
+  }
+
+  if (method === 'GET' && path === '/sensor/samples') {
+    const q = event.queryStringParameters ?? {};
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(q.sensor ?? '')) return json(400, { error: 'sensor is required' });
+    const since = Math.max(Number(q.since) || now - 86_400, now - KEEP_DAYS * 86_400);
+    const items = await queryFrom(`T#${q.sensor}`, since);
+    return json(200, {
+      sensor: q.sensor,
+      since,
+      samples: items.map((it) => ({ t: it.sk, online: it.online ?? null, temp: it.temp ?? null, humidity: it.humidity ?? null })),
+    });
+  }
+
+  const tw = path.match(/^\/sensor\/watch\/([A-Za-z0-9_-]{1,64})$/);
+  if (method === 'PUT' && tw) {
+    let body;
+    try {
+      body = JSON.parse(event.isBase64Encoded ? Buffer.from(event.body ?? '', 'base64').toString() : event.body ?? '');
+    } catch {
+      return json(400, { error: 'body must be JSON' });
+    }
+    // The same rules as the heat pump's; a sensor has no fault to alarm for.
+    const watch = parseHeatWatch({ errorAlarm: false, ...body });
+    if (!watch) return json(400, { error: 'expected {enabled, lowC, warnC, minutes, offlineMinutes}' });
+    await putItem({ pk: `TWATCH#${tw[1]}`, sk: 0, watch: { ...watch, errorAlarm: false } });
+    return json(200, { sensor: tw[1], watch });
   }
 
   const hc = path.match(/^\/heatpump\/([A-Za-z0-9_-]{1,64})\/(set|frost|holiday)$/);

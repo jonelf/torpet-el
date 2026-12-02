@@ -41,7 +41,7 @@ pick **ntfy**, and do the same for any other Focus you use. The ring/silent swit
 silent the alarm shows on the lock screen but makes no sound. Install the app named **ntfy** by Philipp Heckel,
 the author of ntfy.
 
-To change the code, edit `lambda/index.mjs` and run `./deploy.sh` again. Logs: `aws logs tail /aws/lambda/torpet-el --follow --profile personal`.
+To change the code, edit `lambda/index.mjs` (the heat pump is in `lambda/heatpump.mjs`, the thermometers in `lambda/sensors.mjs`) and run `./deploy.sh` again. Logs: `aws logs tail /aws/lambda/torpet-el --follow --profile personal`.
 
 ## Alarms
 
@@ -70,6 +70,17 @@ thermometer. The defaults can be changed per unit under the slider icon on its c
 - **No readings:** the cloud has been unable to read MELCloud for an hour. The same alarm for the app and the phone.
 
 A gap of more than 20 minutes between readings restarts the counting, as for the freezers.
+
+### Thermometer alarms
+
+Tuya temperature sensors (category `wsdcg`, or any device that reports `va_temperature`) come in the same device list as
+the plugs but are kept apart from them, in `META`'s `sensors`. They use the heat pump's rules with lower defaults, since
+the rooms get colder than the heat pump's when the cottage is empty, and a battery sensor may sleep between reports:
+
+- **Cold:** below 5 °C for 30 minutes (priority 5), over once the room is back above 5.5 °C.
+- **Cool:** below 8 °C for 30 minutes, a quieter warning with no follow-up.
+- **Offline:** Tuya says the sensor is offline for 2 hours.
+- **Battery:** the sensor reports a low battery. Sent once, quietly, even when the sensor's alarms are off.
 
 Differences from the app:
 - The alarm periods are built up one reading at a time, so changed settings apply from the next reading instead of
@@ -132,6 +143,11 @@ at least 2 apart) and `PUT /heatpump/<id>/holiday` takes `{ "isEnabled", "startD
 `PUT /heatpump/watch/<id>` with body `{ "enabled", "lowC", "warnC", "minutes", "errorAlarm", "offlineMinutes" }` saves the heat pump's alarm
 settings. `/status` has them per heat pump as `watch`, with `status` (`coldAlarm`, `coolWarning`, `errorAlarm`, `offlineAlarm`).
 
+`/status` has the thermometers as `sensors`: `temp`, `humidity`, `battery` (`low`, `middle` or `high`), `watch` and `status`
+(`coldAlarm`, `coolWarning`, `offlineAlarm`, `batteryLow`). `GET /sensor/samples?sensor=<id>&since=<unix>` returns
+`{ "samples": [{ "t", "online", "temp", "humidity" }] }`. `PUT /sensor/watch/<id>` takes the heat pump's body, `errorAlarm`
+left out.
+
 `POST /refresh` fetches from Tuya right away, as the poll does, and answers `{ "fetchedAt" }`. A second call within 20 seconds just
 returns the last fetch. The refresh button in the app uses it.
 
@@ -141,9 +157,11 @@ returns the last fetch. The refresh button in the app uses it.
 
 | pk | sk | Contents |
 |---|---|---|
-| `META` | 0 | Plugs, latest values, alarm periods, which alarms have been sent |
+| `META` | 0 | Plugs and thermometers, latest values, alarm periods, which alarms have been sent |
 | `WATCH#<id>` | 0 | Alarm settings per plug |
 | `S#<id>` | Unix time | One reading, deleted by TTL |
+| `TWATCH#<id>` | 0 | Alarm settings per thermometer |
+| `T#<id>` | Unix time | One thermometer reading, deleted by TTL |
 | `TOKEN` | 0 | Cached Tuya token |
 | `HP` | 0 | Heat pump: latest values, last fetch, MELCloud errors |
 | `MELCLOUD` | 0 | MELCloud session tokens (the password is not stored here) |

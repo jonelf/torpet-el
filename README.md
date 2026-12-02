@@ -17,10 +17,12 @@ The menu bar shows the watched plugs' current power and the heat pump's room tem
 - **The heat pump**: room temperature, mode, target temperature, Wi-Fi signal, energy used today, and its alarm,
   frost protection and holiday mode status. You can switch it on and off, change the mode and target, and set the
   fan, frost protection and holiday mode.
+- **The thermometers**: Tuya temperature sensors as tiles side by side with temperature, humidity and battery, each with
+  its own cold alarm under the slider icon.
 - **Charts** for the last 6 hours, day or week. *Power* shows every plug with power metering in its own color, with
   each plug's average power; pick a single plug to see its alarm limit and how much of the time the compressor ran.
   *Temperature* shows the heat pump's room temperature and target, shaded where it ran, with the frost protection
-  limit. *Energy* stacks the heat pump's measured kWh with the plugs' estimated kWh, the biggest source at the
+  limit, and each thermometer's temperature as a line of its own. *Energy* stacks the heat pump's measured kWh with the plugs' estimated kWh, the biggest source at the
   bottom. Click a chart to open it as large as the screen allows.
 
 Alarms are sent to the phone through ntfy and as macOS notifications, and again when the problem is over.
@@ -52,9 +54,55 @@ hourly energy. A heat pump problem never stops the freezer alarms. The alarms ar
 - **Offline**: the unit has lost contact with MELCloud for 30 minutes, so the temperature can't be seen.
 - **No readings**: the cloud has been unable to read MELCloud for an hour.
 
-A heat pump that is merely switched off gives no alarm until the room has cooled. Frost protection is MELCloud's
+A heat pump that is merely switched off gives no alarm until the room has cooled.
+
+### The thermometers
+
+Tuya temperature and humidity sensors in the same Smart Life account show up by themselves. The heat pump's
+thermometer sits high on the wall in one room; these show the rest of the cottage. Each has the same kinds of alarm as
+the heat pump, with lower defaults since the other rooms get colder: **cold** below 5 °C for 30 minutes, a quieter
+warning below 8 °C, and **offline** after 2 hours (a battery sensor may sleep between reports). A **low battery** is
+always reported once, even with the alarms off. Frost protection is MELCloud's
 own safety net, and while it is active MELCloud ignores changes to the target temperature: the card says so and
 turns the target off. Turn frost protection off to change the target.
+
+### The thermometers on disk
+
+The app keeps every thermometer reading on disk, so that other apps on the Mac (such as TorpetWeather) can read them
+without asking the cloud. On each refresh, every two minutes, it fetches the readings it doesn't have yet. After a gap
+(the Mac asleep, the app not running) it fetches what is missing, as long as the cloud still has it (90 days). The files
+are kept forever, so after a while they reach further back than the cloud does.
+
+```text
+~/Library/Application Support/TorpetEl/sensors/
+  latest.json                 the latest values, rewritten on every refresh
+  <sensor id>/<yyyy-MM>.csv   every reading, one file per thermometer and month (UTC)
+```
+
+`latest.json` is replaced as a whole (written to a temporary file, then renamed), so a reader never sees half of it:
+
+```json
+{
+  "version": 1,
+  "fetchedAt": 1796215094,
+  "writtenAt": 1796215313,
+  "sensors": [
+    { "id": "bf68…", "name": "Köket", "product": "…", "online": true, "temp": 20.5, "humidity": 38,
+      "battery": "high", "measuredAt": 1796215094 }
+  ]
+}
+```
+
+Times are Unix seconds. `fetchedAt` is when the cloud last fetched from Tuya, and `writtenAt` is when the file was
+written: if `writtenAt` is old, Torpet El isn't running. `measuredAt` is the sensor's newest reading in the archive. A
+value the sensor doesn't report is left out, and `battery` is `low`, `middle` or `high`, with `batteryPercent` when the
+sensor reports one.
+
+The month files start with the header `t,temp,humidity,online`, followed by one line per reading in time order, for
+example `1796215394,20.1,38,1`. The values are Unix seconds, °C, % and `1` or `0`, and a value the sensor didn't report
+is left empty. New lines are added at the end of the file. A reader should skip lines that don't have four fields with a
+number first: that covers the header, and a last line that is still being written. A thermometer removed from the
+account keeps its files, but leaves `latest.json`. A change that breaks readers raises `version`.
 
 ## Build and install
 
@@ -93,6 +141,7 @@ The free IoT Core trial has to be extended now and then under **Cloud → Cloud 
 | `Sources/TorpetEl/Cloud.swift` | Client for the cloud API, and the plug and heat pump models |
 | `Sources/TorpetEl/Alarm.swift` | Alarm settings and status, and notifications |
 | `Sources/TorpetEl/PlugStore.swift` | Fetching from the cloud, switching and heat pump control, alarm notifications, the menu bar text |
+| `Sources/TorpetEl/SensorArchive.swift` | The thermometer readings on disk, for other apps (see *The thermometers on disk*) |
 | `Sources/TorpetEl/Views.swift` | The popover: plugs, heat pump, alarm settings, charts and the big chart window, settings |
 | `Sources/TorpetEl/Format.swift`, `Language.swift` | Formatting, and the language setting (Swedish or English) |
 | `cloud/` | The Lambda function (Tuya in `index.mjs`, the heat pump in `heatpump.mjs`), its CloudFormation stack and setup scripts |

@@ -42,6 +42,40 @@ struct HeatWatch: Codable, Equatable, Sendable {
     var offlineMinutes: Double
 
     static let `default` = HeatWatch(enabled: true, lowC: 10, warnC: 11, minutes: 30, errorAlarm: true, offlineMinutes: 30)
+    /// A room thermometer: the rooms get colder than the heat pump's when the cottage is empty, and a battery sensor may
+    /// sleep between reports. The same as defaultSensorWatch in cloud/lambda/sensors.mjs.
+    static let sensorDefault = HeatWatch(enabled: true, lowC: 5, warnC: 8, minutes: 30, errorAlarm: false, offlineMinutes: 120)
+}
+
+/// A Tuya temperature and humidity sensor. Its alarm settings have the heat pump's shape, without the fault alarm.
+struct Sensor: Identifiable, Decodable, Sendable {
+    struct Status: Decodable, Sendable {
+        let coldSince, offlineSince, lastReading: Double?
+        let coldAlarm, coolWarning, offlineAlarm, batteryLow: Bool?
+    }
+
+    let id: String
+    let name: String
+    let product: String?
+    let online: Bool?
+    let temp: Double?
+    let humidity: Double?
+    /// low, middle or high.
+    let battery: String?
+    let batteryPercent: Double?
+    var watch: HeatWatch?
+    let status: Status?
+
+    var isOnline: Bool { online != false }
+    var hasAlarm: Bool { status?.coldAlarm == true || status?.offlineAlarm == true }
+}
+
+/// One reading of a sensor.
+struct SensorSample: Sendable {
+    let date: Date
+    let online: Bool
+    let temp: Double?
+    let humidity: Double?
 }
 
 struct HeatStatus: Decodable, Sendable {
@@ -141,6 +175,8 @@ struct CloudSnapshot: Decodable, Sendable {
     let tuyaError: String?
     let tuyaFailingSince: Double?
     let plugs: [CloudPlug]
+    /// Missing from a cloud that hasn't been redeployed since thermometers were added.
+    let sensors: [Sensor]?
     // The heat pump fields are missing from a cloud that hasn't been redeployed, or has no MELCloud login.
     let heatPumps: [HeatPump]?
     let heatPumpFetchedAt: Double?
@@ -239,6 +275,21 @@ actor CloudClient {
             HeatSample(date: Date(timeIntervalSince1970: $0.t), room: $0.room, set: $0.set, mode: $0.mode,
                        power: $0.power, rssi: $0.rssi, connected: $0.connected)
         }
+    }
+
+    func sensorSamples(sensor: String, since: Date) async throws -> [SensorSample] {
+        struct R: Decodable {
+            struct S: Decodable { let t: Double; let online: Bool?; let temp, humidity: Double? }
+            let samples: [S]
+        }
+        let data = try await send("GET", "sensor/samples", query: ["sensor": sensor, "since": String(Int(since.timeIntervalSince1970))])
+        return try JSONDecoder().decode(R.self, from: data).samples.map {
+            SensorSample(date: Date(timeIntervalSince1970: $0.t), online: $0.online ?? true, temp: $0.temp, humidity: $0.humidity)
+        }
+    }
+
+    func saveSensorWatch(_ id: String, _ w: HeatWatch) async throws {
+        _ = try await send("PUT", "sensor/watch/\(id)", body: try JSONEncoder().encode(w))
     }
 
     func heatEnergy(unit: String, since: Date) async throws -> [EnergyHour] {

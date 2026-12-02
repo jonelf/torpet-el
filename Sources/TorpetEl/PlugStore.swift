@@ -54,6 +54,17 @@ struct RunBand: Identifiable, Sendable {
     let mode: String?
 }
 
+/// One reading of a thermometer in the temperature chart.
+struct SensorPoint: Identifiable, Sendable {
+    let sensor: String
+    let date: Date
+    let temp: Double
+    /// New part after a gap, so the line isn't drawn across time without readings.
+    let segment: Int
+    var id: String { "\(sensor)|\(date.timeIntervalSince1970)" }
+    var series: String { "\(sensor)|\(segment)" }
+}
+
 struct EnergyBucket: Identifiable, Sendable {
     /// Whose energy: the heat pump's or a plug's name.
     let source: String
@@ -97,6 +108,10 @@ final class PlugStore: ObservableObject {
     @Published private(set) var heatWatch: [String: HeatWatch] = [:]
     @Published private(set) var heatPumpNoData = false
     private var pendingHeatSaves: [String: Task<Void, Never>] = [:]
+    @Published private(set) var sensors: [Sensor] = []
+    @Published private(set) var sensorWatch: [String: HeatWatch] = [:]
+    private var pendingSensorSaves: [String: Task<Void, Never>] = [:]
+    @Published private(set) var sensorSamples: [String: [SensorSample]] = [:]
     @Published private(set) var heatSamples: [HeatSample] = []
     @Published private(set) var energyHours: [EnergyHour] = []
     /// kWh used since midnight, for the heat pump card.
@@ -108,6 +123,7 @@ final class PlugStore: ObservableObject {
     @Published private(set) var switching: Set<String> = []
 
     let client = CloudClient()
+    private let sensorArchive = SensorArchive()
     /// Larm som redan visats som notis, så de inte upprepas efter omstart.
     private var notified = Set(UserDefaults.standard.stringArray(forKey: "notified") ?? [])
     /// Ändrade larminställningar som väntar på att sparas i molnet, per plugg.
@@ -164,11 +180,16 @@ final class PlugStore: ObservableObject {
                 hw[p.id] = pendingHeatSaves[p.id] != nil ? heatWatch[p.id] : (p.watch ?? .default)
             }
             heatWatch = hw
-            if heatPumps.isEmpty {
-                chartKind = .power
-            } else if !plugs.contains(where: \.hasMeter), chartKind == .power {
-                chartKind = .temperature
+            sensors = snap.sensors ?? []
+            var sw: [String: HeatWatch] = [:]
+            for s in sensors { sw[s.id] = pendingSensorSaves[s.id] != nil ? sensorWatch[s.id] : (s.watch ?? .sensorDefault) }
+            sensorWatch = sw
+            // On disk for TorpetWeather. In the background: a first sync fetches up to 90 days.
+            if snap.sensors != nil {
+                let (list, at, client) = (sensors, fetchedAt, client)
+                Task { await sensorArchive.sync(list, fetchedAt: at, client: client) }
             }
+            if !chartKinds.contains(chartKind) { chartKind = chartKinds.first ?? .power }
             await loadEnergyToday()
 
             if chartPlugID == nil || (!chartShowsAll && !plugs.contains(where: { $0.id == chartPlugID })) {
@@ -250,6 +271,30 @@ final class PlugStore: ObservableObject {
                 self.error = L.t("Kunde inte spara värmepumpens larm: ", "Couldn't save the heat pump alarms: ") + error.localizedDescription
             }
             if !Task.isCancelled { pendingHeatSaves[id] = nil }
+        }
+    }
+
+    func sensorWatch(for s: Sensor) -> HeatWatch { sensorWatch[s.id] ?? s.watch ?? .sensorDefault }
+
+    func sensorWatchBinding(for s: Sensor) -> Binding<HeatWatch> {
+        Binding(get: { self.sensorWatch(for: s) }, set: { self.setSensorWatch($0, for: s.id) })
+    }
+
+    private func setSensorWatch(_ w: HeatWatch, for id: String) {
+        var w = w
+        w.warnC = max(w.warnC, w.lowC)
+        w.errorAlarm = false
+        sensorWatch[id] = w
+        pendingSensorSaves[id]?.cancel()
+        pendingSensorSaves[id] = Task {
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            do {
+                try await client.saveSensorWatch(id, w)
+            } catch {
+                self.error = L.t("Kunde inte spara termometerns larm: ", "Couldn't save the thermometer's alarms: ") + error.localizedDescription
+            }
+            if !Task.isCancelled { pendingSensorSaves[id] = nil }
         }
     }
 
@@ -403,7 +448,37 @@ final class PlugStore: ObservableObject {
                                L.t("Rumstemperaturen går inte att se. Wi-Fi eller strömmen på torpet?", "The room temperature can't be seen. Wi-Fi or power at the cottage?")),
                        recovered: (L.t("\(p.name) är online igen", "\(p.name) is back online"), ""))
         }
+        for s in sensors {
+            guard let st = s.status else { continue }
+            let temp = Fmt.temp(s.temp)
+            let since = Fmt.time(st.coldSince.map { Date(timeIntervalSince1970: $0) } ?? Date())
+            transition("\(s.id)|cold", active: st.coldAlarm == true,
+                       alarm: (L.t("\(s.name): kallt på torpet", "\(s.name): cold at the cottage"),
+                               L.t("\(temp) sedan \(since). Vattenrören kan frysa.", "\(temp) since \(since). The water pipes may freeze.")),
+                       recovered: (L.t("\(s.name): varmare igen", "\(s.name): warming up again"), L.t("Just nu \(temp).", "Currently \(temp).")))
+            once("\(s.id)|cool", active: st.coolWarning == true, title: L.t("\(s.name): svalnar", "\(s.name): getting cool"), body: temp)
+            transition("\(s.id)|offline", active: st.offlineAlarm == true,
+                       alarm: (L.t("\(s.name) är offline", "\(s.name) is offline"),
+                               L.t("Termometern hörs inte av. Batteriet, Wi-Fi eller strömmen på torpet?",
+                                   "The thermometer isn't reporting. The battery, Wi-Fi or power at the cottage?")),
+                       recovered: (L.t("\(s.name) är online igen", "\(s.name) is back online"), ""))
+            once("\(s.id)|battery", active: st.batteryLow == true,
+                 title: L.t("\(s.name): batteriet är snart slut", "\(s.name): the battery is running low"),
+                 body: L.t("Byt batteri i termometern.", "Change the thermometer's battery."))
+        }
         UserDefaults.standard.set(Array(notified), forKey: "notified")
+    }
+
+    /// A notice without a follow-up: once when it starts, then nothing until it has ended and starts again.
+    private func once(_ key: String, active: Bool, title: String, body: String) {
+        if active {
+            if !notified.contains(key) {
+                notified.insert(key)
+                Notifier.shared.send(title: title, body: body)
+            }
+        } else {
+            notified.remove(key)
+        }
     }
 
     private func transition(_ key: String, active: Bool, alarm: (String, String), recovered: (String, String)) {
@@ -419,6 +494,7 @@ final class PlugStore: ObservableObject {
     var anyAlarm: Bool {
         status.values.contains { $0.idleAlarm || $0.offlineAlarm } || heatPumpNoData
             || heatPumps.contains { $0.hasError || $0.status?.coldAlarm == true || $0.status?.offlineAlarm == true }
+            || sensors.contains(where: \.hasAlarm)
     }
 
     // MARK: Diagram
@@ -443,22 +519,34 @@ final class PlugStore: ObservableObject {
     /// The heat pump the temperature and energy charts show.
     var chartHeat: HeatPump? { heatPumps.first }
 
+    /// The charts there is something to show in: power needs a metered plug, temperature the heat pump or a
+    /// thermometer, energy the heat pump.
+    var chartKinds: [ChartKind] {
+        var out: [ChartKind] = []
+        if plugs.contains(where: \.hasMeter) { out.append(.power) }
+        if !heatPumps.isEmpty || !sensors.isEmpty { out.append(.temperature) }
+        if !heatPumps.isEmpty { out.append(.energy) }
+        return out
+    }
+
     func loadChart() async {
-        if chartKind != .power, let hp = chartHeat {
+        // As for the power chart, a failed fetch keeps what was there; it tries again at the next refresh.
+        let from = Date().addingTimeInterval(-chartSpan.seconds)
+        if chartKind == .temperature {
             chartLoading = true
             defer { chartLoading = false }
-            let from = Date().addingTimeInterval(-chartSpan.seconds)
-            do {
-                if chartKind == .temperature {
-                    heatSamples = try await client.heatSamples(unit: hp.id, since: from)
-                } else {
-                    energyHours = try await client.heatEnergy(unit: hp.id, since: from)
-                    // The plugs' energy is worked out from their power readings.
-                    for p in plugs where p.hasMeter { await loadChart(p.id) }
-                }
-            } catch {
-                // As for the power chart: it tries again at the next refresh.
+            if let hp = chartHeat, let v = try? await client.heatSamples(unit: hp.id, since: from) { heatSamples = v }
+            for s in sensors {
+                if let v = try? await client.sensorSamples(sensor: s.id, since: from) { sensorSamples[s.id] = v }
             }
+            return
+        }
+        if chartKind == .energy, let hp = chartHeat {
+            chartLoading = true
+            defer { chartLoading = false }
+            if let v = try? await client.heatEnergy(unit: hp.id, since: from) { energyHours = v }
+            // The plugs' energy is worked out from their power readings.
+            for p in plugs where p.hasMeter { await loadChart(p.id) }
             return
         }
         let ids = chartPlugIDs
@@ -544,6 +632,25 @@ final class PlugStore: ObservableObject {
         return (points, bands)
     }
 
+    /// The thermometers' temperatures as lines, split where the readings have gaps or the sensor was offline.
+    func sensorSeries(now: Date = Date()) -> [SensorPoint] {
+        let from = now.addingTimeInterval(-chartSpan.seconds)
+        var out: [SensorPoint] = []
+        for s in sensors {
+            var segment = 0
+            var prev: Date?
+            var any = false
+            for r in sensorSamples[s.id] ?? [] where r.date >= from {
+                guard r.online, let t = r.temp else { prev = nil; continue }
+                if any && (prev == nil || r.date.timeIntervalSince(prev!) > Alarm.maxGap) { segment += 1 }
+                out.append(SensorPoint(sensor: s.name, date: r.date, temp: t, segment: segment))
+                prev = r.date
+                any = true
+            }
+        }
+        return out
+    }
+
     /// The heat pump's measured energy and the metered plugs' estimated energy, per hour or per day for the week view.
     func energyBuckets(now: Date = Date()) -> [EnergyBucket] {
         let from = now.addingTimeInterval(-chartSpan.seconds)
@@ -589,6 +696,8 @@ final class PlugStore: ObservableObject {
 
     /// The cottage's temperature after the freezers' watts, or a warning if the heat pump reports a fault.
     private var heatTitle: String {
+        // A cold room is the alarm that matters most, wherever the thermometer is.
+        if let s = sensors.first(where: { $0.status?.coldAlarm == true }) { return "⚠ \(s.name) " + Fmt.temp(s.temp, unit: false) }
         guard let hp = heatPumps.first else { return "" }
         if hp.hasError { return "⚠ " + hp.name }
         if hp.status?.coldAlarm == true { return "⚠ " + Fmt.temp(hp.room, unit: false) }

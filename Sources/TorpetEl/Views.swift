@@ -44,7 +44,7 @@ struct PopoverView: View {
             }
             if store.showSettings || store.needsSetup {
                 SettingsView(store: store)
-            } else if store.plugs.isEmpty && store.heatPumps.isEmpty {
+            } else if store.plugs.isEmpty && store.heatPumps.isEmpty && store.sensors.isEmpty {
                 if store.fetchedAt != nil {
                     Text(L.t("Inga enheter hittades. Kontrollera att Smart Life-kontot är länkat till molnprojektet (Devices → Link App Account).",
                              "No devices found. Check that the Smart Life account is linked to the cloud project (Devices → Link App Account)."))
@@ -61,6 +61,7 @@ struct PopoverView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 ForEach(store.heatPumps) { HeatPumpCard(store: store, pump: $0) }
+                if !store.sensors.isEmpty { SensorSection(store: store) }
                 PowerChart(store: store)
             }
         }
@@ -528,13 +529,16 @@ private struct HeatControlEditor: View {
 
 private struct HeatWatchEditor: View {
     @Binding var config: HeatWatch
+    /// A room thermometer: no fault alarm, and limits down to freezing.
+    var sensor = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Divider()
-            Toggle(L.t("Larma för värmepumpen", "Alarm for the heat pump"), isOn: $config.enabled)
+            Toggle(sensor ? L.t("Larma för den här termometern", "Alarm for this thermometer") : L.t("Larma för värmepumpen", "Alarm for the heat pump"),
+                   isOn: $config.enabled)
             if config.enabled {
-                Stepper(value: $config.lowC, in: 4...20, step: 0.5) {
+                Stepper(value: $config.lowC, in: (sensor ? 0 : 4)...20, step: 0.5) {
                     Text(L.t("Larma under ", "Alarm below ") + Fmt.temp(config.lowC))
                 }
                 Stepper(value: $config.warnC, in: config.lowC...25, step: 0.5) {
@@ -543,18 +547,122 @@ private struct HeatWatchEditor: View {
                 Stepper(value: $config.minutes, in: 10...240, step: 10) {
                     Text(L.t("Efter ", "After ") + Fmt.duration(config.minutes * 60) + L.t(" under gränsen", " below the limit"))
                 }
-                Toggle(L.t("Larma om pumpen rapporterar fel", "Alarm when the unit reports a fault"), isOn: $config.errorAlarm)
-                Stepper(value: $config.offlineMinutes, in: 10...360, step: 10) {
+                if !sensor {
+                    Toggle(L.t("Larma om pumpen rapporterar fel", "Alarm when the unit reports a fault"), isOn: $config.errorAlarm)
+                }
+                Stepper(value: $config.offlineMinutes, in: 10...(sensor ? 1440 : 360), step: sensor ? 30 : 10) {
                     Text(L.t("Offline-larm efter ", "Offline alarm after ") + Fmt.duration(config.offlineMinutes * 60))
                 }
-                Text(L.t("Temperaturen är värmepumpens egen termometer, som sitter högt på väggen.",
-                         "The temperature is the heat pump's own thermometer, which sits high on the wall."))
+                Text(sensor
+                     ? L.t("Lågt batteri meddelas alltid, även när larmen är av.", "A low battery is always reported, even with the alarms off.")
+                     : L.t("Temperaturen är värmepumpens egen termometer, som sitter högt på väggen.",
+                           "The temperature is the heat pump's own thermometer, which sits high on the wall."))
                     .foregroundStyle(.secondary)
             }
         }
         .font(.caption)
         .toggleStyle(.switch)
         .controlSize(.small)
+    }
+}
+
+// MARK: - Termometrar
+
+/// The room thermometers as tiles side by side. The alarm settings of the one being edited open below, across the full width.
+private struct SensorSection: View {
+    @ObservedObject var store: PlugStore
+    @State private var editing: String?
+
+    var body: some View {
+        VStack(spacing: 10) {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10, alignment: .top), GridItem(.flexible(), alignment: .top)], spacing: 10) {
+                ForEach(store.sensors) { SensorTile(store: store, sensor: $0, editing: $editing) }
+            }
+            if let id = editing, let s = store.sensors.first(where: { $0.id == id }) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(L.t("Larminställningar för ", "Alarm settings for ") + s.name, systemImage: "slider.horizontal.3")
+                        .font(.caption.weight(.semibold))
+                    HeatWatchEditor(config: store.sensorWatchBinding(for: s), sensor: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+    }
+}
+
+private struct SensorTile: View {
+    @ObservedObject var store: PlugStore
+    let sensor: Sensor
+    @Binding var editing: String?
+
+    var body: some View {
+        let w = store.sensorWatch(for: sensor)
+        let st = sensor.status
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Image(systemName: "thermometer.medium").font(.caption)
+                Text(sensor.name).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                Spacer(minLength: 0)
+                battery
+                Button { editing = editing == sensor.id ? nil : sensor.id } label: {
+                    Image(systemName: editing == sensor.id ? "chevron.up" : "slider.horizontal.3")
+                }
+                .buttonStyle(.borderless).help(L.t("Larminställningar", "Alarm settings"))
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(Fmt.temp(sensor.temp, unit: false))
+                    .font(.system(size: 24, weight: .medium, design: .rounded)).monospacedDigit()
+                    .foregroundStyle(sensor.isOnline ? Color.primary : Color.secondary)
+                if let h = sensor.humidity {
+                    Label(Fmt.num(h, decimals: 0) + " %", systemImage: "humidity")
+                        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                        .help(L.t("Luftfuktighet", "Humidity"))
+                }
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                if st?.coldAlarm == true {
+                    Label(L.t("Kallt sedan ", "Cold since ") + Fmt.time(st?.coldSince.map { Date(timeIntervalSince1970: $0) } ?? Date()),
+                          systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                } else if st?.coolWarning == true {
+                    Label(L.t("Svalnar: under \(Fmt.temp(w.warnC))", "Getting cool: below \(Fmt.temp(w.warnC))"),
+                          systemImage: "thermometer.low").foregroundStyle(.orange)
+                }
+                if st?.offlineAlarm == true {
+                    Label(L.t("Offline sedan ", "Offline since ") + Fmt.time(st?.offlineSince.map { Date(timeIntervalSince1970: $0) } ?? Date()),
+                          systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                } else if !sensor.isOnline {
+                    Label("Offline", systemImage: "wifi.slash").foregroundStyle(.orange)
+                }
+                if st?.batteryLow == true {
+                    Label(L.t("Byt batteri", "Change the battery"), systemImage: "battery.25percent").foregroundStyle(.orange)
+                }
+                Text(w.enabled ? L.t("Larm under \(Fmt.temp(w.lowC)) i \(Fmt.duration(w.minutes * 60))",
+                                     "Alarm below \(Fmt.temp(w.lowC)) for \(Fmt.duration(w.minutes * 60))")
+                               : L.t("Larmen är av", "Alarms are off"))
+                    .foregroundStyle(w.enabled ? Color.secondary : Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.caption)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(sensor.hasAlarm ? AnyShapeStyle(Color.red.opacity(0.15)) : AnyShapeStyle(.quaternary.opacity(0.35)),
+                    in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder private var battery: some View {
+        if let b = sensor.battery {
+            let (icon, text): (String, String) = switch b {
+            case "low": ("battery.25percent", L.t("lågt", "low"))
+            case "middle": ("battery.50percent", L.t("halvt", "half"))
+            default: ("battery.100percent", L.t("fullt", "full"))
+            }
+            Image(systemName: icon).font(.caption)
+                .foregroundStyle(b == "low" ? Color.orange : Color.secondary)
+                .help(L.t("Batteri: ", "Battery: ") + (sensor.batteryPercent.map { Fmt.num($0, decimals: 0) + " %" } ?? text))
+        }
     }
 }
 
@@ -666,15 +774,13 @@ private struct PowerChart: View {
 
     var body: some View {
         let metered = store.plugs.filter(\.hasMeter)
-        let hasHeat = !store.heatPumps.isEmpty
-        if !metered.isEmpty || hasHeat {
+        let kinds = store.chartKinds
+        if !kinds.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                if hasHeat {
-                    // Without any metered plug there is no power chart to pick.
+                if kinds.count > 1 {
+                    // Only the charts there is something to show in.
                     Picker("", selection: $store.chartKind) {
-                        ForEach(metered.isEmpty ? ChartKind.allCases.filter { $0 != .power } : ChartKind.allCases) {
-                            Text($0.label).tag($0)
-                        }
+                        ForEach(kinds) { Text($0.label).tag($0) }
                     }
                     .pickerStyle(.segmented).labelsHidden()
                 }
@@ -789,20 +895,26 @@ private struct PowerChart: View {
 
 private struct HeatTempChart: View {
     @ObservedObject var store: PlugStore
+    /// The heat pump's room in orange, as before, then the thermometers.
+    private static let colors: [Color] = [.orange, .blue, .purple, .teal, .pink, .brown]
+
+    /// The lines in the chart: the heat pump's room, then each thermometer, by name.
+    private var sources: [String] { (store.chartHeat.map { [$0.name] } ?? []) + store.sensors.map(\.name) }
 
     var body: some View {
         let now = Date()
         let (pts, bands) = store.heatSeries(now: now)
+        let sensorPts = store.sensorSeries(now: now)
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(L.t("Temperatur", "Temperature")).font(.subheadline.weight(.semibold))
                 Spacer()
-                if let n = store.chartHeat?.name { Text(n).font(.caption).foregroundStyle(.secondary) }
+                if store.sensors.isEmpty, let n = store.chartHeat?.name { Text(n).font(.caption).foregroundStyle(.secondary) }
             }
             SpanPicker(store: store)
             ZStack {
-                chart(pts, bands, now: now).modifier(ChartBox(store: store))
-                if pts.isEmpty {
+                chart(pts, bands, sensorPts, now: now).modifier(ChartBox(store: store))
+                if pts.isEmpty && sensorPts.isEmpty {
                     if store.chartLoading {
                         ProgressView().controlSize(.small)
                     } else {
@@ -812,7 +924,7 @@ private struct HeatTempChart: View {
                     }
                 }
             }
-            if !pts.isEmpty { legendAndSummary(pts, hasBands: !bands.isEmpty) }
+            if !pts.isEmpty || !sensorPts.isEmpty { legendAndSummary(pts, sensorPts, hasBands: !bands.isEmpty) }
         }
     }
 
@@ -826,26 +938,34 @@ private struct HeatTempChart: View {
         }
     }
 
-    private func chart(_ pts: [TempPoint], _ bands: [RunBand], now: Date) -> some View {
-        Chart {
+    private func chart(_ pts: [TempPoint], _ bands: [RunBand], _ sensorPts: [SensorPoint], now: Date) -> some View {
+        let hpName = store.chartHeat?.name ?? ""
+        let names = sources
+        return Chart {
             ForEach(bands) { b in
                 RectangleMark(xStart: .value("Start", b.start), xEnd: .value(L.t("Slut", "End"), b.end))
                     .foregroundStyle(Self.bandColor(b.mode).opacity(0.12))
             }
             ForEach(pts) { p in
                 LineMark(x: .value("Tid", p.date), y: .value("°C", p.room), series: .value("Del", "r\(p.segment)"))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(by: .value(L.t("Källa", "Source"), hpName))
                 if let s = p.set {
                     LineMark(x: .value("Tid", p.date), y: .value(L.t("Mål", "Target"), s), series: .value("Del", "s\(p.segment)"))
                         .foregroundStyle(.green).interpolationMethod(.stepEnd)
                         .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
                 }
             }
+            ForEach(sensorPts) { p in
+                LineMark(x: .value("Tid", p.date), y: .value("°C", p.temp), series: .value("Del", p.series))
+                    .foregroundStyle(by: .value(L.t("Källa", "Source"), p.sensor))
+            }
             if let f = store.chartHeat?.frost, f.isEnabled {
                 RuleMark(y: .value(L.t("Frostskydd", "Frost protection"), f.min))
                     .foregroundStyle(.blue.opacity(0.6)).lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 3]))
             }
         }
+        .chartForegroundStyleScale(domain: names, range: names.indices.map { Self.colors[$0 % Self.colors.count] })
+        .chartLegend(names.count > 1 ? .visible : .hidden)
         .chartYScale(domain: .automatic(includesZero: false))
         .chartXScale(domain: now.addingTimeInterval(-store.chartSpan.seconds)...now)
         .chartXAxis {
@@ -864,11 +984,23 @@ private struct HeatTempChart: View {
         }
     }
 
-    private func legendAndSummary(_ pts: [TempPoint], hasBands: Bool) -> some View {
-        let rooms = pts.map(\.room)
-        let avg = rooms.reduce(0, +) / Double(rooms.count)
-        var parts = ["Min \(Fmt.temp(rooms.min()))", "Max \(Fmt.temp(rooms.max()))", L.t("Medel ", "Average ") + Fmt.temp(avg)]
-        parts.append(L.t("orange: rum, grön streckad: mål", "orange: room, dashed green: target") + (hasBands ? L.t(", skuggat: igång", ", shaded: running") : ""))
+    private func legendAndSummary(_ pts: [TempPoint], _ sensorPts: [SensorPoint], hasBands: Bool) -> some View {
+        let heatNote = L.t("grön streckad: mål", "dashed green: target") + (hasBands ? L.t(", skuggat: igång", ", shaded: running") : "")
+        if sensorPts.isEmpty {
+            // The heat pump alone: min, max and average, as before.
+            let rooms = pts.map(\.room)
+            let avg = rooms.reduce(0, +) / Double(rooms.count)
+            let parts = ["Min \(Fmt.temp(rooms.min()))", "Max \(Fmt.temp(rooms.max()))", L.t("Medel ", "Average ") + Fmt.temp(avg),
+                         L.t("orange: rum, ", "orange: room, ") + heatNote]
+            return Text(parts.joined(separator: "  ·  ")).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+        }
+        // Several lines: the range of each, in the legend's order.
+        var ranges: [(String, [Double])] = []
+        if let hp = store.chartHeat, !pts.isEmpty { ranges.append((hp.name, pts.map(\.room))) }
+        let bySensor = Dictionary(grouping: sensorPts, by: \.sensor)
+        for s in store.sensors { if let ps = bySensor[s.name] { ranges.append((s.name, ps.map(\.temp))) } }
+        var parts = ranges.map { name, v in "\(name) \(Fmt.num(v.min() ?? 0))–\(Fmt.temp(v.max()))" }
+        if !pts.isEmpty { parts.append(heatNote) }
         return Text(parts.joined(separator: "  ·  ")).font(.caption).foregroundStyle(.secondary).monospacedDigit()
     }
 }
