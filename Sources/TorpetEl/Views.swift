@@ -150,7 +150,7 @@ private struct PlugToggle: View {
     }
 }
 
-/// Watched plugs (the freezers) as tiles side by side, the rest as one line each. The alarm settings of the plug
+/// Watched plugs (the freezers) as tiles side by side, the rest as compact rows, also two per line. The alarm settings of the plug
 /// being edited open below, across the full width, so a narrow tile never has to hold them.
 private struct PlugSection: View {
     @ObservedObject var store: PlugStore
@@ -166,13 +166,9 @@ private struct PlugSection: View {
                 }
             }
             if !others.isEmpty {
-                VStack(spacing: 0) {
-                    ForEach(Array(others.enumerated()), id: \.element.id) { i, p in
-                        if i > 0 { Divider() }
-                        PlugRow(store: store, plug: p, editing: $editing)
-                    }
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible())], spacing: 6) {
+                    ForEach(others) { PlugRow(store: store, plug: $0, editing: $editing) }
                 }
-                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
             }
             if let id = editing, let p = store.plugs.first(where: { $0.id == id }) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -233,23 +229,23 @@ private struct PlugRow: View {
     @Binding var editing: String?
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "powerplug").font(.caption).foregroundStyle(.secondary)
-            Text(plug.name).font(.subheadline).lineLimit(1)
-            Spacer(minLength: 4)
+        HStack(spacing: 5) {
+            Text(plug.name).font(.subheadline).lineLimit(1).truncationMode(.tail)
+                .help(plug.name)
+            Spacer(minLength: 2)
             if plug.hasMeter {
-                Text(Fmt.watts(plug.power)).font(.subheadline).monospacedDigit()
+                Text(Fmt.watts(plug.power)).font(.caption).monospacedDigit().lineLimit(1).fixedSize()
                     .foregroundStyle(plug.online ? Color.primary : Color.secondary)
-            } else {
-                Text(L.t("Ingen elmätning", "No power metering")).font(.caption).foregroundStyle(.secondary)
             }
-            PlugToggle(store: store, plug: plug)
+            PlugToggle(store: store, plug: plug).fixedSize()
             Button { editing = editing == plug.id ? nil : plug.id } label: {
                 Image(systemName: editing == plug.id ? "chevron.up" : "slider.horizontal.3")
             }
             .buttonStyle(.borderless).help(L.t("Larminställningar", "Alarm settings"))
         }
-        .padding(.horizontal, 10).padding(.vertical, 6)
+        .padding(.horizontal, 8).padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
